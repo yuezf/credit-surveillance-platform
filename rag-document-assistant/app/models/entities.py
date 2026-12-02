@@ -1,5 +1,5 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from pgvector.sqlalchemy import VECTOR
@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Date,
+    DateTime,
     ForeignKey,
     Index,
     Integer,
@@ -18,7 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -304,3 +305,50 @@ class FinancialFact(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         server_default=text("false"),
     )
+
+
+class AgentRun(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """Historical case identity survives borrower/page changes or deletion.
+
+    Tenant deletion purges its audit data. Borrower/period UUIDs deliberately
+    have no foreign keys: historical reads authorize against the run's tenant.
+    """
+
+    __tablename__ = "agent_runs"
+    __table_args__ = (
+        CheckConstraint("status IN ('running', 'finished', 'interrupted')", name="status_values"),
+        CheckConstraint(
+            "(status = 'running' AND finished_at IS NULL AND termination_reason IS NULL AND result IS NULL) OR "
+            "(status = 'finished' AND finished_at IS NOT NULL AND termination_reason IS NOT NULL AND result IS NOT NULL) OR "
+            "(status = 'interrupted' AND finished_at IS NOT NULL AND termination_reason IS NOT NULL AND result IS NULL)",
+            name="outcome_consistency",
+        ),
+        Index("ix_agent_runs_tenant_created", "tenant_id", "created_at"),
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    borrower_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    prior_period_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    current_period_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default="running")
+    snapshot: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    configuration: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    termination_reason: Mapped[str | None] = mapped_column(String(40))
+    result: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+
+
+class AgentStep(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "agent_steps"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_agent_steps_run_sequence"),
+        UniqueConstraint("run_id", "kind", "number", name="uq_agent_steps_run_operation"),
+        CheckConstraint("sequence > 0 AND number > 0", name="positive_order"),
+        CheckConstraint("kind IN ('model', 'tool')", name="kind_values"),
+        CheckConstraint("status IN ('started', 'completed')", name="status_values"),
+    )
+    run_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)

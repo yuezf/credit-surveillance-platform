@@ -4,7 +4,7 @@ A tenant-scoped backend for borrower-document retrieval and evidence-backed cred
 
 **Python · FastAPI · PostgreSQL / pgvector · SQLAlchemy · Gemini / OpenAI-compatible APIs · Docker**
 
-The document API and local analyst agent are implemented. The agent currently covers one borrower, two reporting periods, and one leverage rule. Findings remain drafts requiring analyst review; durable run storage and approval/resume are the next development stages.
+The document API and local analyst agent are implemented. The agent currently covers one borrower, two reporting periods, and one leverage rule. Findings remain drafts requiring analyst review. PostgreSQL run history is available through an explicit persisted runner; approval/resume remains a later stage.
 
 [Architecture](#architecture) · [Local setup](#local-setup) · [API](#api) · [Credit investigation](#credit-investigation) · [Testing](#testing) · [Documentation](#documentation)
 
@@ -17,7 +17,8 @@ The document API and local analyst agent are implemented. The agent currently co
 | Financial calculations | Uses `Decimal` arithmetic and explicit measurement windows to calculate gross debt / TTM EBITDA and evaluate a strict leverage threshold. |
 | Analyst agent | Chooses among six case-scoped tools, reads facts and evidence, and returns a cited draft finding or a human-review escalation. |
 | Evidence validation | Checks citation scope, prior full-page inspection, page hashes, and exact quote presence before accepting an agent finding. |
-| Execution controls | Limits model turns, attempted tool calls, and wall-clock time; returns explicit termination reasons and an inspectable in-memory trace. |
+| Execution controls | Limits model turns, attempted tool calls, and wall-clock time; returns explicit termination reasons and an inspectable trace. |
+| Audit history | Persists run snapshots, ordered model/tool requests and responses, and terminal outcomes; tenant-scoped history remains readable after source changes. |
 
 ## Architecture
 
@@ -52,7 +53,7 @@ API identity comes from an active, hash-stored service key. Agent tools receive 
 
 ### Storage and indexing
 
-PostgreSQL stores tenants, borrowers, reporting periods, document metadata, page text, chunks, canonical facts, and 768-dimensional vectors. Original PDF bytes are stored separately under content-addressed local paths or S3 keys.
+PostgreSQL stores tenants, borrowers, reporting periods, document metadata, page text, chunks, canonical facts, agent run history, and 768-dimensional vectors. Original PDF bytes are stored separately under content-addressed local paths or S3 keys.
 
 Document IDs derive from tenant identity and the original file hash. Duplicate uploads reuse existing documents unless reprocessing is explicitly requested. The RAG ingestion path supports chunks spanning page boundaries. The credit indexer chunks stored pages individually and preserves page IDs and fact-to-page references; a conflicting index/model is rejected rather than silently replaced.
 
@@ -197,13 +198,13 @@ The seed is idempotent: it inserts missing records, verifies existing fixture va
 
 The default budgets are 12 model turns, 24 attempted tool calls, and 120 seconds per run. Calls execute sequentially. A valid draft or escalation ends the run immediately; limits, timeouts, invalid model responses, and fatal errors produce explicit termination reasons.
 
-The result contains tool arguments/results, model-reported usage, elapsed time, and any terminal outcome. It lives in memory and can be exported as JSON; it is not yet persisted in application tables. Human review is an outcome, not a notification, approval queue, or resumable workflow.
+The result contains tool arguments/results, model-reported usage, elapsed time, and any terminal outcome. `run_investigation()` returns it in memory. `run_persisted_investigation()` additionally commits starting facts/rules, model/tool requests and responses, evidence snapshots, and the outcome to PostgreSQL, returning a run ID for tenant-scoped lookup. See the [history and notebook guide](docs/agent-history-stage.md). Human review is an outcome, not a notification, approval queue, or resumable workflow.
 
 See the [notebook setup and execution guide](docs/bounded-agent-stage.md) for a complete invocation. Model and embedding requests use the configured provider and are subject to that project's billing tier and quotas.
 
 ## Testing
 
-GitHub Actions applies migrations, checks model/schema drift, runs unit tests, and executes six PostgreSQL integration-test modules against a fresh pgvector database. External model calls are mocked in automated tests.
+GitHub Actions applies migrations, checks model/schema drift, runs unit tests, and executes seven PostgreSQL integration-test modules against a fresh pgvector database. External model calls are mocked in automated tests.
 
 Run unit tests from `rag-document-assistant/`:
 
@@ -223,7 +224,7 @@ RUN_DATABASE_TESTS=1 DATABASE_URL="$TEST_DATABASE_URL" python -m unittest discov
 
 Coverage includes tenant isolation, original-byte storage, duplicate ingestion, transaction rollback, provenance validation, financial measurement semantics, exact threshold behavior, tool contracts, fabricated citations, missing evidence, unauthorized scope, and loop limits/timeouts.
 
-Recorded validation: **160 passing tests**, including 62 PostgreSQL tests. A real embedding smoke test retrieved the expected supporting page; a live agent investigation produced a page-cited draft in three model turns and eight tool calls. These are single-case checks, not broad accuracy, cost, or latency benchmarks. See the [embedding results](docs/embedding-run-2026-10-25.md) and [agent trace/report](docs/agent-run-2026-10-26.md).
+Recorded validation: **180 passing tests**, including 79 PostgreSQL tests. A real embedding smoke test retrieved the expected supporting page; a live agent investigation produced a page-cited draft in three model turns and eight tool calls. These are single-case checks, not broad accuracy, cost, or latency benchmarks. See the [embedding results](docs/embedding-run-2026-10-25.md) and [agent trace/report](docs/agent-run-2026-10-26.md).
 
 ## Deployment and operating limits
 
@@ -233,11 +234,11 @@ Operational boundaries to account for:
 
 - **Extraction:** text PDFs only; OCR, reliable table reconstruction, and automated financial-fact extraction are not implemented.
 - **Execution:** ingestion is synchronous. The agent's POSIX deadline requires a macOS/Linux main thread; it is not a threaded web-server or background-worker runtime.
-- **Durability:** agent steps and outcomes lack database persistence, restart recovery, and approval/resume. Model-call retries are disabled in the loop adapter.
+- **Durability:** the persisted runner records incremental audit history; restart recovery and approval/resume remain unimplemented. Abandoned runs remain identifiable as incomplete, with no automatic resumption. Model-call retries are disabled in the loop adapter.
 - **Evidence quality:** exact quote validation does not verify claim entailment. Retrieval thresholds and explanation quality need a broader evaluation set.
 - **Operations:** individual analyst roles, request rate limits, retention workflows, production monitoring, and backup/restore validation remain outstanding.
 
-Next work focuses on durable input/rule snapshots and run traces, broader agent evaluations, and resumable analyst review. Background execution and retry semantics follow that foundation.
+Next work focuses on broader agent evaluations and resumable analyst review. Background execution and retry semantics follow that foundation.
 
 ## Repository layout
 
@@ -254,6 +255,7 @@ rag-document-assistant/
 │   ├── credit_indexing.py               # Page-preserving credit index
 │   ├── investigation_tools.py           # Search, findings, and escalation
 │   ├── agent_loop.py, agent_model.py    # Bounded execution and model adapter
+│   ├── agent_history.py                 # Durable run snapshots and trace lookup
 │   ├── embedding_backend.py             # Explicit embedding-service adapter
 │   └── models/                          # SQLAlchemy entities
 ├── migrations/                          # Alembic schema versions
@@ -271,6 +273,7 @@ rag-document-assistant/
 - [Credit indexing, retrieval, and outcome contracts](docs/search-outcomes-stage.md)
 - [Embedding adapter](docs/embedding-adapter-stage.md)
 - [Agent loop, notebook execution, and failure modes](docs/bounded-agent-stage.md)
+- [Persisted run history and reconstruction](docs/agent-history-stage.md)
 - [Development roadmap](docs/agent-learning-roadmap.md)
 - [AWS architecture and deployment reference](docs/aws-rag-lab/README.md)
 - [AWS verification record](docs/aws-rag-lab/verification.md)

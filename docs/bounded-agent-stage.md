@@ -1,6 +1,8 @@
 # Stage 4: a bounded model/tool loop
 
-This stage connects the six existing tools to a real tool-calling model. It adds
+This stage connects the six existing tools to a real tool-calling model.
+The later [history stage](agent-history-stage.md) adds an opt-in persisted wrapper;
+the in-memory loop described here remains available. It adds
 no framework, API route, schema migration, background worker, or database run
 persistence. A run returns an in-memory result and steps that can be displayed or
 exported. Review is a terminal escalation, not a resumable approval workflow yet.

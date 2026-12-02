@@ -13,6 +13,7 @@ from decimal import Context, Decimal, localcontext
 from typing import Literal
 
 
+LEVERAGE_RULE_VERSION = "gross-debt-ttm-ebitda-v1"
 LEVERAGE_THRESHOLD = Decimal("4.5")
 
 

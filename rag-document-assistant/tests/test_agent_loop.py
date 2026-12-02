@@ -179,6 +179,9 @@ class AgentLoopTests(unittest.TestCase):
         adapter._client.with_options.assert_called_once_with(timeout=2, max_retries=0)
         self.assertEqual(result.message, message)
         self.assertEqual(result.usage, {"prompt_tokens": 123})
+        request = adapter._client.with_options.return_value.chat.completions.create.call_args.kwargs
+        self.assertEqual(adapter.trace_settings()["max_tokens"], request["max_tokens"])
+        self.assertEqual(adapter.trace_settings()["tool_choice"], request["tool_choice"])
 
 
 if __name__ == "__main__":

@@ -4,11 +4,18 @@ from app.agent_loop import ModelTurn
 
 
 class ConfiguredInvestigationModel:
+    _REQUEST_OPTIONS = {"tool_choice": "auto", "max_tokens": 2048}
+
     def __init__(self):
         from app.configure import LLM_MODEL
         from app.model_client import client
         self.model_name = LLM_MODEL
         self._client = client
+
+    def trace_settings(self):
+        # Do not infer omitted provider defaults such as temperature.
+        return {**self._REQUEST_OPTIONS, "max_retries": 0,
+                "request_timeout_cap_seconds": 30}
 
     def next_turn(self, messages, tools, *, timeout_seconds):
         from openai import APITimeoutError
@@ -17,7 +24,7 @@ class ConfiguredInvestigationModel:
                 timeout=timeout_seconds, max_retries=0,
             ).chat.completions.create(
                 model=self.model_name, messages=messages, tools=tools,
-                tool_choice="auto", max_tokens=2048,
+                **self._REQUEST_OPTIONS,
             )
         except APITimeoutError as exc:
             raise TimeoutError("Model request timed out") from exc

@@ -11,7 +11,7 @@ windows, a repeatable synthetic case with page-linked facts, and an authorized
 case evaluator. The calculation/rule result is returned in memory. The fixture
 seeds pages without embeddings. An explicit adapter and one real
 embedding smoke test now exist, as does the bounded local model/tool loop.
-Database run persistence remains planned.
+PostgreSQL run history is implemented; restart/resume and approval remain planned.
 
 ## 1. Typed tools before a model
 
@@ -59,6 +59,10 @@ usage/cost controls. No framework or multi-agent orchestration is required here.
 Practice: handle malformed arguments and explain how the loop terminates.
 
 ## 4. Trace persistence and evaluations
+
+Implemented locally: [durable run history and reconstruction](agent-history-stage.md).
+History is saved incrementally; it is not resumable execution. Broader real-model
+evaluations remain planned.
 
 Persist the exact calculation inputs and rule result used for a run, its tool
 calls/results, evidence references, and outcome. Snapshots must remain

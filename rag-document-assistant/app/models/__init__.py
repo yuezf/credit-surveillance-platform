@@ -1,5 +1,7 @@
 from app.models.base import Base
 from app.models.entities import (
+    AgentRun,
+    AgentStep,
     Borrower,
     Document,
     DocumentChunk,
@@ -12,6 +14,8 @@ from app.models.entities import (
 
 __all__ = [
     "Base",
+    "AgentRun",
+    "AgentStep",
     "Tenant",
     "TenantAPIKey",
     "Borrower",

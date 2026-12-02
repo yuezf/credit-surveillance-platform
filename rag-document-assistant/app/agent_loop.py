@@ -9,6 +9,7 @@ import math
 import signal
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Protocol
@@ -71,12 +72,30 @@ Termination = Literal[
 
 
 class AgentRunResult(ToolModel):
+    run_id: uuid.UUID | None = None
     termination_reason: Termination
     outcome: DraftFinding | HumanReview | None = None
     model_turns: int
     tool_calls: int
     elapsed_seconds: float
     steps: tuple[AgentStep, ...]
+
+
+@dataclass(frozen=True)
+class AgentTraceEvent:
+    kind: Literal["model", "tool"]
+    number: int
+    phase: Literal["started", "completed"]
+    elapsed_seconds: float
+    payload: dict[str, Any]
+
+
+class TracePersistenceError(RuntimeError):
+    """Fail closed if durable recording fails; never expose provider/DB details."""
+
+    def __init__(self, run_id=None):
+        self.run_id = run_id
+        super().__init__("Investigation trace could not be durably recorded")
 
 
 @dataclass(frozen=True)
@@ -170,23 +189,29 @@ def _wall_clock_deadline(seconds: float):
         signal.signal(signal.SIGALRM, old_handler)
 
 
+def validate_run_limits(max_steps, max_tool_calls, timeout_seconds):
+    for value in (max_steps, max_tool_calls):
+        if type(value) is not int or value <= 0:
+            raise ValueError("Step/tool limits must be positive integers")
+    if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        raise ValueError("Timeout must be finite and positive")
+
+
 def run_investigation(
     session, context: CaseContext, model: InvestigationModel, *, embeddings=None,
     max_steps: int = 12, max_tool_calls: int = 24, timeout_seconds: float = 120,
     on_step: Callable[[AgentStep], None] | None = None,
+    on_event: Callable[[AgentTraceEvent], None] | None = None,
 ) -> AgentRunResult:
     """Run one fresh case. Limits count turns and attempted tool calls separately.
 
     Callback is for local display; it must be fast and must not mutate run state.
     Deadline covers authorization, model calls, tools, and callbacks. It stops
     local execution, but cannot retract a request already received by a provider.
-    No commit is performed, and no outcome is persisted.
+    The core performs no database writes. An optional on_event recorder may
+    commit audit events; recording failures propagate as TracePersistenceError.
     """
-    for value in (max_steps, max_tool_calls):
-        if type(value) is not int or value <= 0:
-            raise ValueError("Step/tool limits must be positive integers")
-    if isinstance(timeout_seconds, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
-        raise ValueError("Timeout must be finite and positive")
+    validate_run_limits(max_steps, max_tool_calls, timeout_seconds)
     context = CaseContext.model_validate(context)
     started = time.monotonic()
     steps = []
@@ -196,6 +221,12 @@ def run_investigation(
     def finish(reason, outcome=None):
         return AgentRunResult(termination_reason=reason, outcome=outcome,
             model_turns=turns, tool_calls=calls, elapsed_seconds=elapsed(), steps=tuple(steps))
+    def emit(kind, number, phase, payload):
+        if on_event is not None:
+            try:
+                on_event(AgentTraceEvent(kind, number, phase, elapsed(), payload))
+            except Exception as exc:
+                raise TracePersistenceError() from exc
     def record(step):
         steps.append(step)
         if on_step is not None:
@@ -236,12 +267,17 @@ def run_investigation(
                 if remaining <= 0:
                     return finish("timeout")
                 turns += 1
+                emit("model", turns, "started", {"messages": messages, "tools": definitions,
+                    "timeout_seconds": min(30.0, remaining)})
                 try:
                     turn = model.next_turn(messages, definitions, timeout_seconds=min(30.0, remaining))
                 except TimeoutError:
+                    emit("model", turns, "completed", {"error": {"code": "timeout"}})
                     return finish("timeout")
                 except Exception:
+                    emit("model", turns, "completed", {"error": {"code": "model_error"}})
                     return finish("model_error")
+                emit("model", turns, "completed", {"message": turn.message, "usage": turn.usage})
                 record(AgentStep(kind="model", number=turns, elapsed_seconds=elapsed(), usage=turn.usage))
                 message = turn.message
                 if not isinstance(message, dict) or message.get("role") != "assistant":
@@ -273,7 +309,14 @@ def run_investigation(
                         return finish("tool_limit")
                     calls += 1
                     function = call["function"]
-                    result = dispatch_tool(registry, function["name"], function["arguments"])
+                    emit("tool", calls, "started", {"tool_name": function["name"],
+                        "call_id": call["id"], "arguments": function["arguments"]})
+                    try:
+                        result = dispatch_tool(registry, function["name"], function["arguments"])
+                    except Exception:
+                        emit("tool", calls, "completed", {"error": {"code": "tool_error"}})
+                        return finish("tool_error")
+                    emit("tool", calls, "completed", {"result": result})
                     record(AgentStep(kind="tool", number=calls, elapsed_seconds=elapsed(),
                         tool_name=function["name"], call_id=call["id"], arguments=function["arguments"], result=result))
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
@@ -282,6 +325,8 @@ def run_investigation(
                     if not result["ok"] and result["error"]["code"] in ("scope_unavailable", "data_unavailable"):
                         return finish("scope_unavailable" if result["error"]["code"] == "scope_unavailable" else "tool_error")
             return finish("step_limit")
+    except TracePersistenceError:
+        raise
     except _DeadlineExpired:
         return finish("timeout")
     except Exception:
